@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cerrno>
 #include <cstdio>
 #include <cstring>
 #include <iomanip>
@@ -300,11 +301,16 @@ std::string Frame::format() const {
 // Kiss layer
 // =============================================================================
 bool Kiss::open(const std::string& device, int baud) {
+    eof_ = false;
+    out_.clear();
     return serial_.open(device, baud);
 }
 
 bool Kiss::open_fd(int fd) {
+    if (fd < 0) return false;
     ext_fd_ = fd;
+    eof_    = false;
+    out_.clear();
     // Ensure non-blocking I/O (same contract as Serial::open)
     int fl = ::fcntl(ext_fd_, F_GETFL, 0);
     if (fl >= 0) ::fcntl(ext_fd_, F_SETFL, fl | O_NONBLOCK);
@@ -314,58 +320,90 @@ bool Kiss::open_fd(int fd) {
 void Kiss::close() {
     serial_.close();
     if (ext_fd_ >= 0) { ::close(ext_fd_); ext_fd_ = -1; }
+    out_.clear();
+    eof_ = false;
 }
 
-bool Kiss::raw_write(const uint8_t* data, std::size_t len) {
-    if (ext_fd_ >= 0) {
-        // Simple loop to handle partial writes (TCP etc.)
-        std::size_t sent = 0;
-        while (sent < len) {
-            ssize_t n = ::write(ext_fd_, data + sent, len - sent);
-            if (n < 0) return errno == EAGAIN || errno == EWOULDBLOCK
-                              ? sent == len : false;
-            sent += static_cast<std::size_t>(n);
+// Writes as much of out_ as the fd takes now.  False once the fd failed.
+bool Kiss::flush_out() {
+    while (!out_.empty() && !eof_) {
+        ssize_t n = ext_fd_ >= 0 ? ::write(ext_fd_, out_.data(), out_.size())
+                                 : serial_.write(out_.data(), out_.size());
+        if (n > 0) {
+            out_.erase(out_.begin(), out_.begin() + n);
+            continue;
         }
-        return true;
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return true;
+        eof_ = true;   // EPIPE, ECONNRESET, EIO …: the transport is gone
+        return false;
     }
-    return serial_.write(data, len) == (ssize_t)len;
+    return !eof_;
+}
+
+// Frames are never cut: what the fd does not take now (a full socket
+// buffer, EAGAIN) is kept in out_ and written by the next poll() or send.
+// out_ is bounded (1 MiB): beyond it frames are dropped (false), as a radio
+// channel would lose them; AX.25 retransmits.
+bool Kiss::raw_write(const uint8_t* data, std::size_t len) {
+    if (!is_open() || eof_) return false;
+    if (out_.size() + len > (1u << 20)) { flush_out(); if (out_.size() + len > (1u << 20)) return false; }
+    out_.insert(out_.end(), data, data + len);
+    return flush_out();
 }
 
 bool Kiss::send_frame(const std::vector<uint8_t>& ax25) {
     if (on_send_hook) return on_send_hook(ax25);   // test / simulation path
-    auto f = kiss::encode(ax25);
+    auto f = kiss::encode(ax25, kiss::Cmd::Data, port_);
     return raw_write(f.data(), f.size());
 }
 
 void Kiss::set_txdelay(int ms) {
     std::vector<uint8_t> d{static_cast<uint8_t>(ms / 10)};
-    auto f = kiss::encode(d, kiss::Cmd::TxDelay);
+    auto f = kiss::encode(d, kiss::Cmd::TxDelay, port_);
     raw_write(f.data(), f.size());
 }
 void Kiss::set_persistence(int val) {
     std::vector<uint8_t> d{static_cast<uint8_t>(val)};
-    auto f = kiss::encode(d, kiss::Cmd::Persistence);
+    auto f = kiss::encode(d, kiss::Cmd::Persistence, port_);
     raw_write(f.data(), f.size());
 }
 void Kiss::set_slottime(int ms) {
     std::vector<uint8_t> d{static_cast<uint8_t>(ms / 10)};
-    auto f = kiss::encode(d, kiss::Cmd::SlotTime);
+    auto f = kiss::encode(d, kiss::Cmd::SlotTime, port_);
     raw_write(f.data(), f.size());
 }
 
 void Kiss::poll() {
-    if (!is_open()) return;
-    uint8_t buf[512];
-    ssize_t n;
-    if (ext_fd_ >= 0)
-        n = ::read(ext_fd_, buf, sizeof(buf));
-    else
-        n = serial_.read(buf, sizeof(buf));
-    if (n <= 0) return;
-    auto frames = decoder_.feed(buf, static_cast<std::size_t>(n));
-    for (auto& kf : frames)
-        if (kf.command == kiss::Cmd::Data && on_frame_)
-            on_frame_(kf.data);
+    if (!is_open() || eof_) return;
+    if (!out_.empty()) flush_out();
+    uint8_t buf[4096];
+    // Drain what is there now (bounded, so one busy port cannot starve
+    // the caller's other work).
+    for (int round = 0; round < 16 && !eof_; ++round) {
+        ssize_t n;
+        if (ext_fd_ >= 0)
+            n = ::read(ext_fd_, buf, sizeof(buf));
+        else
+            n = serial_.read(buf, sizeof(buf));
+        if (n == 0) {
+            // EOF on a socket / pipe; an idle serial port (VMIN 0) also
+            // reads 0, so only an external fd reports it.
+            if (ext_fd_ >= 0) eof_ = true;
+            return;
+        }
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            if (errno != EAGAIN && errno != EWOULDBLOCK) eof_ = true;
+            return;
+        }
+        auto frames = decoder_.feed(buf, static_cast<std::size_t>(n));
+        for (auto& kf : frames)
+            if (kf.command == kiss::Cmd::Data && on_frame_ &&
+                (rx_port_ < 0 || kf.port == rx_port_))
+                on_frame_(kf.data);
+        if (static_cast<std::size_t>(n) < sizeof(buf)) return;
+    }
 }
 
 // =============================================================================
@@ -407,21 +445,21 @@ void Connection::tx_disc() {
 }
 void Connection::tx_ua(bool pf) {
     Frame f;
-    f.dest = remote_; f.src = local_;
+    f.dest = remote_; f.src = local_; f.digis = cfg_.digis;
     f.ctrl = static_cast<uint8_t>(UA_BASE | (pf ? PF_BIT : 0));
     f.has_pid = false;
     router_->send_frame(f);
 }
 void Connection::tx_dm(bool pf) {
     Frame f;
-    f.dest = remote_; f.src = local_;
+    f.dest = remote_; f.src = local_; f.digis = cfg_.digis;
     f.ctrl = static_cast<uint8_t>(DM_BASE | (pf ? PF_BIT : 0));
     f.has_pid = false;
     router_->send_frame(f);
 }
 void Connection::tx_rr(bool pf) {
     Frame f;
-    f.dest = remote_; f.src = local_;
+    f.dest = remote_; f.src = local_; f.digis = cfg_.digis;
     f.ctrl = mk_rr(vr_, pf);
     f.has_pid = false;
     router_->send_frame(f);
@@ -620,7 +658,7 @@ void Connection::handle_frame(const Frame& f, Millis now) {
                 // REJ carries NR and P/F — no separate RR needed.
                 rx_since_ack_ = 0;
                 Frame rej;
-                rej.dest = remote_; rej.src = local_;
+                rej.dest = remote_; rej.src = local_; rej.digis = cfg_.digis;
                 rej.ctrl = mk_rej(vr_, f.get_pf());
                 rej.has_pid = false;
                 router_->send_frame(rej);
@@ -739,6 +777,32 @@ Connection* Router::connect(const Addr& remote) {
     return c;
 }
 
+Connection* Router::connect(const Addr& remote, const Addr& local,
+                            const std::vector<Addr>& digis) {
+    Config cfg = cfg_;
+    if (!digis.empty()) cfg.digis = digis;
+    auto* c = new Connection(this, conns_, local.empty() ? cfg_.mycall : local,
+                             remote, cfg, /*outgoing=*/true);
+    c->start_connect(now_ms());
+    return c;
+}
+
+void Router::add_local(const Addr& a) {
+    if (a.empty() || is_local(a)) return;
+    aliases_.push_back(a);
+}
+
+void Router::remove_local(const Addr& a) {
+    for (std::size_t i = 0; i < aliases_.size(); ++i)
+        if (aliases_[i] == a) { aliases_.erase(aliases_.begin() + i); return; }
+}
+
+bool Router::is_local(const Addr& a) const {
+    if (a == cfg_.mycall) return true;
+    for (const auto& x : aliases_) if (x == a) return true;
+    return false;
+}
+
 void Router::listen(std::function<void(Connection*)> on_accept) {
     on_accept_ = std::move(on_accept);
 }
@@ -821,8 +885,16 @@ void Router::route(std::vector<uint8_t> raw, Millis now) {
         return;   // UI is connectionless; nothing else to do
     }
 
-    // Connected-mode frames: only process those addressed to us
-    if (!(f.dest == cfg_.mycall)) return;
+    // Connected-mode frames: only process those addressed to us (mycall
+    // or an alias), and only once every digipeater on the path has
+    // repeated them (before that the frame is still on its way).
+    // (A session opened from an address that is not an alias is ours too.)
+    if (!is_local(f.dest) && !find(f.dest, f.src)) return;
+    for (const auto& d : f.digis) if (!d.repeated) return;
+
+    // The path back: the received digipeaters, reversed.
+    std::vector<Addr> back(f.digis.rbegin(), f.digis.rend());
+    for (auto& d : back) d.repeated = false;
 
     // Try to find existing session: dest=us, src=remote
     Connection* conn = find(f.dest, f.src);
@@ -836,9 +908,12 @@ void Router::route(std::vector<uint8_t> raw, Millis now) {
     // with DM(F=P) so the remote knows we have no connection.
     // (Silently dropping causes the remote to loop in polling/retransmit limbo.)
     if (f.type() != Frame::Type::SABM) {
+        // (a DM answering a DM would loop between two stacks)
+        if (f.type() == Frame::Type::DM) return;
         Frame dm;
         dm.dest    = f.src;
-        dm.src     = cfg_.mycall;
+        dm.src     = f.dest;
+        dm.digis   = back;
         dm.ctrl    = static_cast<uint8_t>(DM_BASE | (f.get_pf() ? PF_BIT : 0));
         dm.has_pid = false;
         tx(dm);
@@ -850,13 +925,15 @@ void Router::route(std::vector<uint8_t> raw, Millis now) {
         if (on_accept_) {
             // Create Connection in DISCONNECTED state; give caller a chance to
             // attach callbacks (on_connect, on_data, etc.) BEFORE we send UA.
-            auto* c = new Connection(this, conns_, cfg_.mycall, f.src, cfg_, /*outgoing=*/false);
+            Config cfg = cfg_;
+            cfg.digis = back;
+            auto* c = new Connection(this, conns_, f.dest, f.src, cfg, /*outgoing=*/false);
             on_accept_(c);             // caller sets callbacks here
             c->handle_frame(f, now);   // → sends UA, fires on_connect
         } else {
             // Reject: send DM
             Frame dm;
-            dm.dest = f.src; dm.src = cfg_.mycall;
+            dm.dest = f.src; dm.src = f.dest; dm.digis = back;
             dm.ctrl = static_cast<uint8_t>(DM_BASE | (f.get_pf() ? PF_BIT : 0));
             dm.has_pid = false;
             tx(dm);

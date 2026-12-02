@@ -923,6 +923,17 @@ kiss.send_frame(ax25_bytes);
 
 // Drive the I/O loop from your event loop
 kiss.poll();   // non-blocking read; fires callback for each frame
+
+// KISS port (multi-port TNCs such as Direwolf): frames go out on port 2,
+// received data frames on other ports are ignored
+kiss.set_port(2);
+
+// The transport went away (TCP peer closed, read/write error): reopen it
+if (kiss.eof()) { kiss.close(); /* reconnect */ }
+
+// Bytes a full socket buffer could not take yet (written by the next
+// poll()/send_frame(); frames are never cut, at most 1 MiB is kept)
+std::size_t waiting = kiss.tx_pending();
 ```
 
 ### `ax25::Router`
@@ -943,6 +954,17 @@ router.listen([](Connection* conn) {
 // Initiate an outgoing connection
 Connection* conn = router.connect(Addr::make("N0CALL"));
 // on_connect fires synchronously if peer responds instantly
+
+// More local addresses (other SSIDs / callsigns): frames to any of them are
+// ours; an accepted connection's local() tells which one was called, so one
+// router can offer a service per SSID
+router.add_local(Addr::make("N0CALL-7"));
+router.is_local(Addr::make("N0CALL-7"));    // true
+router.remove_local(Addr::make("N0CALL-7"));
+
+// Connect from a given local address, optionally through digipeaters
+Connection* c2 = router.connect(Addr::make("W1AW-7"), Addr::make("N0CALL-3"),
+                                {Addr::make("RELAY")});
 
 // Send a connectionless UI frame
 router.send_ui(Addr::make("N0CALL"), 0xF0, "hello");
@@ -989,6 +1011,13 @@ if (!conn->has_unacked()) {
 // Addresses
 Addr local  = conn->local();
 Addr remote = conn->remote();
+
+// Digipeater path (an incoming session answers through the received path,
+// reversed; frames not yet repeated by every digipeater are not processed)
+const std::vector<Addr>& path = conn->path();
+
+// Back-pressure: bytes given to send() not yet acknowledged
+if (conn->queued_bytes() < 1024) { /* read more from the application */ }
 
 // Timer tick — call from your event/poll loop
 conn->tick(ax25::now_ms());

@@ -3,7 +3,8 @@
 //
 // Format supported:
 //   [section]
-//   key = value    ; inline comment (also # supported)
+//   key = value    ; inline comment (also # supported, after whitespace;
+//                    a value may start with '#' or contain one: #ax25, x#y)
 //
 // Example:
 //   IniConfig cfg;
@@ -27,9 +28,7 @@ public:
         if (!f.is_open()) return false;
         std::string line, section;
         while (std::getline(f, line)) {
-            // strip inline comments
-            std::string::size_type c = line.find_first_of(";#");
-            if (c != std::string::npos) line.resize(c);
+            line = strip_comment_(line);
             line = trim_(line);
             if (line.empty()) continue;
             if (line.front() == '[' && line.back() == ']') {
@@ -94,6 +93,28 @@ public:
 
 private:
     std::map<std::string, std::map<std::string, std::string>> data_;
+
+    // Comments: a line starting with ';' or '#', and an inline ';' or '#'
+    // that follows whitespace after some value text.  So "key = v ; note"
+    // is "v", while "channel = #ax25" keeps its '#' (an IRC channel, a
+    // colour) and "a = x#y" keeps "x#y".
+    static std::string strip_comment_(const std::string& line) {
+        std::string::size_type b = line.find_first_not_of(" \t");
+        if (b == std::string::npos) return std::string();
+        if (line[b] == ';' || line[b] == '#') return std::string();
+        std::string::size_type start = line.find('=');
+        if (line[b] == '[') start = line.find(']');
+        if (start == std::string::npos) return line;
+        bool seen = line[b] == '[';   // value text seen (a section: its name)
+        for (std::string::size_type i = start + 1; i < line.size(); ++i) {
+            char c = line[i];
+            if ((c == ';' || c == '#') && seen &&
+                (line[i - 1] == ' ' || line[i - 1] == '\t'))
+                return line.substr(0, i);
+            if (c != ' ' && c != '\t') seen = true;
+        }
+        return line;
+    }
 
     static std::string trim_(const std::string& s) {
         auto b = s.find_first_not_of(" \t\r\n");

@@ -1,5 +1,28 @@
 # AX25Toolkit — Spec
 
+## Library additions for multi-service stacks (2026-12-02)
+
+Asked for by AX25Net (an AX.25 / TCP-IP / IRC stack built on this library: "use the
+AX25ToolKit and feel free to change it").  All C++11, existing API unchanged.
+
+| # | Change | Why |
+|---|---|---|
+| L1 | `Router::add_local` / `remove_local` / `is_local` / `aliases()`: local addresses besides `mycall`; an accepted `Connection::local()` is the address called | one stack offers a service per SSID (IRC on -6, a gateway on -7 …) |
+| L2 | `Router::connect(remote, local, digis)` | sessions from another SSID, through digipeaters |
+| L3 | Connected-mode frames are processed only once every digipeater has repeated them; an incoming session answers (UA, RR, REJ, DM) through the received path reversed (`Connection::path()`) | before, a frame heard direct before the digipeater repeated it was taken, and answers went direct |
+| L4 | No DM in answer to a DM for an unknown session | two stacks could bounce DMs forever |
+| L5 | `Kiss`: a write the socket cannot take (EAGAIN, partial) is kept and written by the next `poll()` / `send_frame()` (`tx_pending()`, at most 1 MiB) | frames were cut mid-way on a full TCP buffer |
+| L6 | `Kiss::eof()`: the TCP peer closed or the fd failed | KISS-over-TCP clients reconnect |
+| L7 | `Kiss::poll()` reads up to 16 × 4 KiB a call | one 512-byte read per poll was slow on busy links |
+| L8 | `Kiss::set_port()` / `port()`: KISS port for sending and receiving | multi-port TNCs (Direwolf channels) |
+| L9 | `Connection::queued_bytes()` | back-pressure for programs feeding a session from a socket |
+| L10 | `ini.hpp`: an inline comment starts at `;` / `#` after whitespace following value text; a value may start with `#` | `channel = #ax25` read as empty |
+
+Evidence: `test/test_ax25lib.cpp` 191 tests (11 new: RouterAliases ×4, RouterPath ×2,
+ConnectionQueue, KissIo ×3, IniConfig.HashInValues), all passing (run here with a minimal
+GoogleTest stand-in, as GoogleTest is not installed on this machine); `bbs`, `ax25tnc`,
+`ax25sim`, `ax25send`, `ax25kiss` build without warnings.
+
 ## BTKissBridge — the Bluetooth KISS bridge is a tool of its own (2026-12-02)
 
 Gustavo: "there is a tool to connect kiss serial from a BLE and bluetooth at AX25ToolKit,

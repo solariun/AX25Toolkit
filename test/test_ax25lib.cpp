@@ -2378,6 +2378,213 @@ TEST(ScriptFinder, ResolveAbsolutePath) {
     cleanup_test_dir(dir);
 }
 
+// =============================================================================
+// 14. Local aliases, digipeater paths, KISS ports, buffered writes, EOF
+// =============================================================================
+TEST(RouterAliases, IncomingToAliasTellsWhichAddress) {
+    VirtualNet net;
+    net.router_b.add_local(Addr::make("N0CALL-7"));
+    EXPECT_TRUE(net.router_b.is_local(Addr::make("N0CALL-7")));
+    EXPECT_TRUE(net.router_b.is_local(Addr::make("N0CALL")));
+    EXPECT_FALSE(net.router_b.is_local(Addr::make("N0CALL-8")));
+    Connection* accepted = nullptr;
+    std::string got;
+    net.router_b.listen([&](Connection* c) {
+        accepted = c;
+        c->on_data = [&](const uint8_t* d, std::size_t n) { got.append((const char*)d, n); };
+    });
+    auto* a = net.router_a.connect(Addr::make("N0CALL-7"));
+    ASSERT_NE(accepted, nullptr);
+    EXPECT_EQ(accepted->local(), Addr::make("N0CALL-7"));
+    EXPECT_EQ(a->state(), Connection::State::CONNECTED);
+    a->send("hello alias");
+    EXPECT_EQ(got, "hello alias");
+    delete a;
+    delete accepted;
+}
+
+TEST(RouterAliases, UnknownSsidIsNotAnswered) {
+    VirtualNet net;
+    auto* a = net.router_a.connect(Addr::make("N0CALL-9"));
+    // nobody answers N0CALL-9: still waiting for UA
+    EXPECT_EQ(a->state(), Connection::State::CONNECTING);
+    delete a;
+}
+
+TEST(RouterAliases, ConnectFromAnotherLocalAddress) {
+    VirtualNet net;
+    Connection* accepted = nullptr;
+    std::string got;
+    net.router_b.listen([&](Connection* c) { accepted = c; });
+    auto* a = net.router_a.connect(Addr::make("N0CALL"), Addr::make("W1AW-3"));
+    a->on_data = [&](const uint8_t* d, std::size_t n) { got.append((const char*)d, n); };
+    ASSERT_NE(accepted, nullptr);
+    EXPECT_EQ(accepted->remote(), Addr::make("W1AW-3"));
+    EXPECT_EQ(a->state(), Connection::State::CONNECTED);
+    accepted->send("back to -3");
+    EXPECT_EQ(got, "back to -3");
+    delete a;
+    delete accepted;
+}
+
+TEST(RouterAliases, RemoveLocal) {
+    Kiss k;
+    Router r(k, make_cfg("N0CALL"));
+    r.add_local(Addr::make("N0CALL-1"));
+    r.add_local(Addr::make("N0CALL-1"));   // once only
+    EXPECT_EQ(r.aliases().size(), 1u);
+    r.remove_local(Addr::make("N0CALL-1"));
+    EXPECT_FALSE(r.is_local(Addr::make("N0CALL-1")));
+}
+
+TEST(RouterPath, FrameNotYetRepeatedIsIgnored) {
+    Kiss kb;
+    Router rb(kb, make_cfg("N0CALL"));
+    std::vector<std::vector<uint8_t>> sent;
+    kb.on_send_hook = [&](const std::vector<uint8_t>& f) { sent.push_back(f); return true; };
+    Connection* accepted = nullptr;
+    rb.listen([&](Connection* c) { accepted = c; });
+    Frame sabm;
+    sabm.dest = Addr::make("N0CALL"); sabm.src = Addr::make("W1AW");
+    sabm.digis.push_back(Addr::make("RELAY"));
+    sabm.ctrl = 0x3F; sabm.has_pid = false;
+    kb.test_inject(sabm.encode());           // RELAY has not repeated it yet
+    EXPECT_EQ(accepted, nullptr);
+    EXPECT_TRUE(sent.empty());
+    sabm.digis[0].repeated = true;
+    kb.test_inject(sabm.encode());           // now it has
+    ASSERT_NE(accepted, nullptr);
+    ASSERT_EQ(accepted->path().size(), 1u);
+    EXPECT_EQ(accepted->path()[0], Addr::make("RELAY"));
+    ASSERT_EQ(sent.size(), 1u);
+    Frame ua;
+    ASSERT_TRUE(Frame::decode(sent[0], ua));
+    EXPECT_EQ(ua.type(), Frame::Type::UA);
+    ASSERT_EQ(ua.digis.size(), 1u);          // the answer goes back through RELAY
+    EXPECT_EQ(ua.digis[0], Addr::make("RELAY"));
+    EXPECT_FALSE(ua.digis[0].repeated);
+    delete accepted;
+}
+
+TEST(RouterPath, NoDmAnsweringDm) {
+    Kiss kb;
+    Router rb(kb, make_cfg("N0CALL"));
+    int sent = 0;
+    kb.on_send_hook = [&](const std::vector<uint8_t>&) { ++sent; return true; };
+    Frame dm;
+    dm.dest = Addr::make("N0CALL"); dm.src = Addr::make("W1AW");
+    dm.ctrl = 0x1F; dm.has_pid = false;
+    kb.test_inject(dm.encode());
+    EXPECT_EQ(sent, 0);
+}
+
+TEST(ConnectionQueue, QueuedBytesCountsUntilAcked) {
+    VirtualNet net;
+    Connection* accepted = nullptr;
+    net.router_b.listen([&](Connection* c) { accepted = c; });
+    // hold B's answers: A's frames stay unacknowledged
+    auto* a = net.router_a.connect(Addr::make("N0CALL"));
+    ASSERT_NE(accepted, nullptr);
+    std::vector<std::vector<uint8_t>> held;
+    net.kiss_a.on_send_hook = [&](const std::vector<uint8_t>& f) { held.push_back(f); return true; };
+    std::string big(300, 'x');
+    a->send(big);
+    EXPECT_EQ(a->queued_bytes(), 300u);
+    for (auto& f : held) net.kiss_b.test_inject(f);   // B gets them and answers
+    EXPECT_EQ(a->queued_bytes(), 0u);                  // all acknowledged
+    delete a;
+    delete accepted;
+}
+
+#include <sys/socket.h>
+TEST(KissIo, EofWhenPeerCloses) {
+    int sv[2];
+    ASSERT_EQ(socketpair(AF_UNIX, SOCK_STREAM, 0, sv), 0);
+    Kiss k;
+    ASSERT_TRUE(k.open_fd(sv[0]));
+    k.poll();
+    EXPECT_FALSE(k.eof());
+    ::close(sv[1]);
+    k.poll();
+    EXPECT_TRUE(k.eof());
+    k.close();
+}
+
+TEST(KissIo, FullSocketBufferKeepsFramesWhole) {
+    int sv[2];
+    ASSERT_EQ(socketpair(AF_UNIX, SOCK_STREAM, 0, sv), 0);
+    int small = 2048;
+    setsockopt(sv[0], SOL_SOCKET, SO_SNDBUF, &small, sizeof small);
+    setsockopt(sv[1], SOL_SOCKET, SO_RCVBUF, &small, sizeof small);
+    Kiss tx, rx;
+    ASSERT_TRUE(tx.open_fd(sv[0]));
+    ASSERT_TRUE(rx.open_fd(sv[1]));
+    std::vector<std::vector<uint8_t>> got;
+    rx.set_on_frame([&](std::vector<uint8_t> f) { got.push_back(f); });
+    const int N = 200;
+    for (int i = 0; i < N; ++i) {
+        std::vector<uint8_t> f(300, static_cast<uint8_t>(i));
+        f[0] = 0xC0; f[1] = 0xDB;            // bytes that need escaping
+        EXPECT_TRUE(tx.send_frame(f));
+    }
+    EXPECT_GT(tx.tx_pending(), 0u);         // the socket could not take it all
+    for (int round = 0; round < 10000 && (int)got.size() < N; ++round) {
+        tx.poll();
+        rx.poll();
+    }
+    ASSERT_EQ((int)got.size(), N);
+    EXPECT_EQ(tx.tx_pending(), 0u);
+    for (int i = 0; i < N; ++i) {
+        ASSERT_EQ(got[i].size(), 300u);
+        EXPECT_EQ(got[i][0], 0xC0);
+        EXPECT_EQ(got[i][1], 0xDB);
+        EXPECT_EQ(got[i][299], static_cast<uint8_t>(i));
+    }
+    tx.close();
+    rx.close();
+}
+
+TEST(KissIo, PortSendsAndFilters) {
+    int sv[2];
+    ASSERT_EQ(socketpair(AF_UNIX, SOCK_STREAM, 0, sv), 0);
+    Kiss k;
+    ASSERT_TRUE(k.open_fd(sv[0]));
+    k.set_port(2);
+    EXPECT_EQ(k.port(), 2);
+    std::vector<uint8_t> payload{1, 2, 3};
+    ASSERT_TRUE(k.send_frame(payload));
+    uint8_t buf[64];
+    ssize_t n = ::read(sv[1], buf, sizeof buf);
+    ASSERT_EQ(n, 6);
+    EXPECT_EQ(buf[1], 0x20);                 // port 2, data
+    int frames = 0;
+    k.set_on_frame([&](std::vector<uint8_t>) { ++frames; });
+    auto p0 = kiss::encode(payload, kiss::Cmd::Data, 0);
+    auto p2 = kiss::encode(payload, kiss::Cmd::Data, 2);
+    (void)::write(sv[1], p0.data(), p0.size());
+    (void)::write(sv[1], p2.data(), p2.size());
+    k.poll();
+    EXPECT_EQ(frames, 1);                    // only port 2's
+    k.close();
+    ::close(sv[1]);
+}
+
+TEST(IniConfig, HashInValues) {
+    const char* path = "/tmp/test_ax25tk_hash.ini";
+    {
+        FILE* f = fopen(path, "w");
+        ASSERT_NE(f, nullptr);
+        fprintf(f, "# full-line comment\n[irc] ; section comment\nchannel = #ax25\npair = x#y\nnote = text ; comment\nhash = v # comment\n");
+        fclose(f);
+    }
+    IniConfig cfg;
+    ASSERT_TRUE(cfg.load(path));
+    EXPECT_EQ(cfg.get("irc", "channel"), "#ax25");
+    EXPECT_EQ(cfg.get("irc", "pair"), "x#y");
+    EXPECT_EQ(cfg.get("irc", "note"), "text");
+    EXPECT_EQ(cfg.get("irc", "hash"), "v");
+}
+
 // Main — GoogleTest entry point
 int main(int argc, char** argv) {
     ::testing::InitGoogleTest(&argc, argv);

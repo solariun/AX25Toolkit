@@ -320,8 +320,24 @@ public:
     void set_persistence(int val);
     void set_slottime(int ms);
 
-    // Read from transport; fires on_frame for each complete AX.25 payload
+    // Read from transport; fires on_frame for each complete AX.25 payload.
+    // Also writes out what an earlier send could not (tx_pending()).
     void poll();
+
+    // KISS port (0-15) frames are sent on; received data frames on other
+    // ports are ignored.  Default 0 (send), any port accepted (-1 receive
+    // filter off until set_port() is called).
+    void set_port(int port) { port_ = port & 0x0F; rx_port_ = port_; }
+    int  port() const { return port_; }
+
+    // True once the transport is gone: the TCP peer closed, or a read or
+    // write failed for good (not EAGAIN).  A serial port never reports EOF
+    // on an empty read (VMIN 0 returns 0 bytes when idle).
+    bool eof() const { return eof_; }
+
+    // Bytes accepted by send_frame() but not yet written (a full socket
+    // buffer): they go out on the next poll() or send_frame().
+    std::size_t tx_pending() const { return out_.size(); }
 
     // ── Test / simulation hooks ───────────────────────────────────────────
     // Simulate receiving an AX.25 payload (as if read from the transport).
@@ -336,10 +352,16 @@ private:
     // Write helper: writes to ext_fd_ if set, otherwise to serial_.
     bool raw_write(const uint8_t* data, std::size_t len);
 
+    bool flush_out();             // write out_ as far as the fd takes it
+
     Serial        serial_;
     int           ext_fd_ = -1;   // externally-provided fd (TCP, PTY, …)
     kiss::Decoder decoder_;
     std::function<void(std::vector<uint8_t>)> on_frame_;
+    std::vector<uint8_t> out_;    // written later (EAGAIN / partial write)
+    int  port_    = 0;            // KISS port for sending
+    int  rx_port_ = -1;           // KISS port accepted (-1 = any)
+    bool eof_     = false;
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -372,6 +394,19 @@ public:
     bool        connected()   const { return state_ == State::CONNECTED; }
     const Addr& remote()      const { return remote_; }
     const Addr& local()       const { return local_; }
+
+    // Digipeater path this session uses (for an incoming session: the
+    // received path reversed).
+    const std::vector<Addr>& path() const { return cfg_.digis; }
+
+    // Bytes given to send() not yet acknowledged by the peer (queued and
+    // in flight): applications use it for back-pressure.
+    std::size_t queued_bytes() const {
+        std::size_t n = 0;
+        for (const auto& b : send_buf_) n += b.size();
+        for (const auto& u : unacked_)  n += u.data.size();
+        return n;
+    }
 
     // True when there are frames in-flight (sent but not yet acked) or
     // queued to send.  Keep-alive should NOT inject data while this is true
@@ -454,6 +489,19 @@ public:
     // Initiate outgoing connection (returns heap-allocated Connection; caller owns)
     Connection* connect(const Addr& remote);
 
+    // The same from one of this router's local addresses (mycall or an
+    // alias), optionally through digipeaters (empty: Config::digis).
+    Connection* connect(const Addr& remote, const Addr& local,
+                        const std::vector<Addr>& digis = {});
+
+    // Local addresses besides Config::mycall (other SSIDs or callsigns):
+    // connected-mode frames to any of them are ours, and an incoming
+    // connection's local() tells which one was called.
+    void add_local(const Addr& a);
+    void remove_local(const Addr& a);
+    bool is_local(const Addr& a) const;
+    const std::vector<Addr>& aliases() const { return aliases_; }
+
     // Accept incoming connections (callback fires with heap-allocated Connection)
     void listen(std::function<void(Connection*)> on_accept);
 
@@ -489,6 +537,7 @@ public:
 private:
     Kiss&               kiss_;
     Config              cfg_;
+    std::vector<Addr>   aliases_;     // local addresses besides cfg_.mycall
     ObjList<Connection> conns_;
     std::function<void(Connection*)> on_accept_;
 
