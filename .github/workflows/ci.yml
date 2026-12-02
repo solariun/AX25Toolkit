@@ -27,7 +27,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
-
+        with:
+          submodules: true
       # ── Linux deps ─────────────────────────────────────────────────────────
       - name: Install dependencies (Ubuntu)
         if: runner.os == 'Linux'
@@ -83,7 +84,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
-
+        with:
+          submodules: true
       - name: Build bt_kiss_bridge
         run: make bt_kiss_bridge
 

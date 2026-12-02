@@ -1,5 +1,24 @@
 # AX25Toolkit — Spec
 
+## BTKissBridge — the Bluetooth KISS bridge is a tool of its own (2026-12-02)
+
+Gustavo: "there is a tool to connect kiss serial from a BLE and bluetooth at AX25ToolKit,
+please move it to repo and link it, also full document it, it is important to be set as
+a tool on its own".
+
+* **Moved** to https://github.com/solariun/BTKissBridge (MIT): `src/bt_kiss_bridge.cpp`,
+  `src/bt_sniffer.cpp`, `lib/bt_ble_native.h`, `lib/bt_ble_linux.cpp`,
+  `lib/bt_ble_macos.mm`, `lib/bt_rfcomm_macos.h/.mm`, `etc/ble_kiss_monitor.py`, and their
+  documentation (README "Compatible Radios", §18, §19, §23; DESIGN §10, §11), now its
+  README, docs/REFERENCE.md, docs/RADIOS.md and docs/DESIGN.md.
+* **Linked** back as the submodule `external/BTKissBridge`: `make bt_kiss_bridge`,
+  `make bt_sniffer`, `make ble_kiss_bridge`, `make all`, `make install` work as before
+  (built by BTKissBridge's Makefile, copied to `bin/`; `CXX=` / `PKG_CONFIG_PATH=` given to
+  make reach it, for the armhf release). CI and release workflows check out submodules;
+  the BBS installer clones with `--recursive` and runs `git submodule update --init`.
+* `lib/ax25dump.hpp` stays here (ax25kiss and ax25tnc use it); BTKissBridge has a copy.
+* README and DESIGN keep their section numbers, each moved section a short pointer.
+
 ## kiss_modem — TX Queue & Audio Redesign
 
 ### Problem

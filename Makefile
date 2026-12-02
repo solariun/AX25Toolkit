@@ -58,29 +58,9 @@ GTEST_LDFLAGS += -lpthread
 LIB_OBJ   = $(BUILDDIR)/ax25lib.o
 BASIC_OBJ = $(BUILDDIR)/basic.o
 
-# ── Native BLE (BlueZ D-Bus on Linux, CoreBluetooth on macOS) ──────────────
-ifeq ($(UNAME), Linux)
-    DBUS_CFLAGS := $(shell pkg-config --cflags dbus-1 2>/dev/null)
-    DBUS_LIBS   := $(shell pkg-config --libs   dbus-1 2>/dev/null || echo "-ldbus-1")
-    BLE_OBJ      = $(BUILDDIR)/bt_ble_linux.o
-    BLE_SYS      = $(DBUS_LIBS) -lpthread
-    BLUETOOTH_LIBS = -lbluetooth
-    ifneq ($(filter arm%,$(shell uname -m)),)
-        BLUETOOTH_LIBS += -latomic
-    endif
-else
-    DBUS_CFLAGS :=
-    BLE_OBJ      = $(BUILDDIR)/bt_ble_macos.o
-    BLE_SYS      = -framework CoreBluetooth -framework Foundation \
-                   -framework IOKit -framework IOBluetooth -lpthread
-    BLUETOOTH_LIBS =
-endif
-
-ifneq ($(UNAME), Linux)
-    BT_MACOS_OBJ = $(BUILDDIR)/bt_rfcomm_macos.o
-else
-    BT_MACOS_OBJ =
-endif
+# ── BTKissBridge (Bluetooth KISS bridge): its own repository, here as the submodule
+#    external/BTKissBridge (git submodule update --init); built by its own Makefile
+BTKB ?= external/BTKissBridge
 
 # ── Targets ─────────────────────────────────────────────────────────────────
 PREFIX    ?= /usr/local
@@ -120,10 +100,6 @@ $(BINDIR)/basic_tool: $(SRCDIR)/basic_tool.cpp $(BASIC_OBJ) | $(BINDIR)
 $(BINDIR)/ax25send: $(SRCDIR)/ax25send.cpp $(LIB_OBJ) | $(BINDIR)
 	$(CXX) $(CXXFLAGS) -o $@ $< $(LIB_OBJ)
 
-$(BINDIR)/bt_sniffer: $(SRCDIR)/bt_sniffer.cpp $(LIBDIR)/ax25dump.hpp | $(BINDIR)
-	$(CXX) $(CXXFLAGS) -o $@ $< $(LDUTIL)
-	@echo "Built: bin/bt_sniffer"
-
 # ── Shorthand targets (so `make bbs` still works) ──────────────────────────
 bbs: $(BINDIR)/bbs
 ax25kiss: $(BINDIR)/ax25kiss
@@ -152,21 +128,16 @@ test: $(BINDIR)/test_ax25lib $(BINDIR)/test_kiss_modem
 	$(BINDIR)/test_ax25lib --gtest_color=yes
 	$(BINDIR)/test_kiss_modem --gtest_color=yes
 
-# ── Native BLE object compilation ──────────────────────────────────────────
-$(BUILDDIR)/bt_ble_linux.o: $(LIBDIR)/bt_ble_linux.cpp $(LIBDIR)/bt_ble_native.h | $(BUILDDIR)
-	$(CXX) $(CXXFLAGS) $(DBUS_CFLAGS) -c -o $@ $<
+# ── bt_kiss_bridge and bt_sniffer: built in the BTKissBridge submodule, copied to bin/
+#    (CXX, PKG_CONFIG_PATH … given on the command line reach its Makefile too)
+.PHONY: btkb-build
+btkb-build: | $(BINDIR)
+	@test -f $(BTKB)/Makefile || { echo "BTKissBridge is missing: git submodule update --init"; exit 1; }
+	$(MAKE) -C $(BTKB) bin/bt_kiss_bridge bin/bt_sniffer
+	cp $(BTKB)/bin/bt_kiss_bridge $(BTKB)/bin/bt_sniffer $(BINDIR)/
+	@echo "Built: bin/bt_kiss_bridge, bin/bt_sniffer (BTKissBridge)"
 
-$(BUILDDIR)/bt_ble_macos.o: $(LIBDIR)/bt_ble_macos.mm $(LIBDIR)/bt_ble_native.h | $(BUILDDIR)
-	$(CXX) $(CXXFLAGS) -fobjc-arc -c -o $@ $<
-
-$(BUILDDIR)/bt_rfcomm_macos.o: $(LIBDIR)/bt_rfcomm_macos.mm $(LIBDIR)/bt_rfcomm_macos.h | $(BUILDDIR)
-	$(CXX) $(CXXFLAGS) -fobjc-arc -c -o $@ $<
-
-$(BINDIR)/bt_kiss_bridge: $(SRCDIR)/bt_kiss_bridge.cpp $(BLE_OBJ) $(BT_MACOS_OBJ) | $(BINDIR)
-	$(CXX) $(CXXFLAGS) $(DBUS_CFLAGS) \
-	    -o $@ $< $(BLE_OBJ) $(BT_MACOS_OBJ) \
-	    $(BLE_SYS) $(BLUETOOTH_LIBS)
-	@echo "Built: bin/bt_kiss_bridge"
+$(BINDIR)/bt_kiss_bridge $(BINDIR)/bt_sniffer: btkb-build
 
 # Backward-compatible alias: ble_kiss_bridge -> bt_kiss_bridge
 $(BINDIR)/ble_kiss_bridge: $(BINDIR)/bt_kiss_bridge
@@ -231,7 +202,7 @@ install:
 	@mkdir -p $(HOME)/.ax25toolkit/scripts
 	@cp -n etc/bbs.ini $(HOME)/.ax25toolkit/bbs.ini 2>/dev/null || true
 	@cp etc/kiss_exit.sh $(HOME)/.ax25toolkit/kiss_exit.sh
-	@cp etc/ble_kiss_monitor.py $(HOME)/.ax25toolkit/ble_kiss_monitor.py
+	@cp $(BTKB)/etc/ble_kiss_monitor.py $(HOME)/.ax25toolkit/ble_kiss_monitor.py 2>/dev/null || true
 	@cp scripts/*.bas $(HOME)/.ax25toolkit/scripts/ 2>/dev/null || true
 	@echo "Done."
 
@@ -353,8 +324,8 @@ help:
 	@echo "  ax25sim        PTY-based AX.25 simulator"
 	@echo "  ax25send       Fire-and-forget APRS/UI sender"
 	@echo "  basic_tool     Standalone BASIC script runner"
-	@echo "  bt_kiss_bridge BLE/Classic BT KISS bridge"
-	@echo "  bt_sniffer     KISS proxy tap for bridge debugging"
+	@echo "  bt_kiss_bridge BLE/Classic BT KISS bridge (BTKissBridge submodule)"
+	@echo "  bt_sniffer     KISS proxy tap for bridge debugging (BTKissBridge submodule)"
 	@echo "  kiss_modem       Software TNC with soundcard DSP"
 	@echo "  test           Build and run test suite"
 	@echo "  clean          Remove build/ and bin/"

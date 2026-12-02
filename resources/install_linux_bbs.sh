@@ -225,6 +225,7 @@ if [[ -d "${INSTALL_DIR}/.git" ]]; then
     git fetch origin
     git checkout "${AX25Toolkit_BRANCH}"
     git pull origin "${AX25Toolkit_BRANCH}"
+    git submodule update --init --recursive   # BTKissBridge (bt_kiss_bridge, bt_sniffer)
 
     # Re-exec the updated install.sh if it changed (avoids running stale script)
     UPDATED_SCRIPT="${INSTALL_DIR}/resources/install_linux_bbs.sh"
@@ -234,7 +235,7 @@ if [[ -d "${INSTALL_DIR}/.git" ]]; then
     fi
 else
     info "Cloning ${AX25Toolkit_REPO} → ${INSTALL_DIR}"
-    git clone --branch "${AX25Toolkit_BRANCH}" "${AX25Toolkit_REPO}" "${INSTALL_DIR}"
+    git clone --recursive --branch "${AX25Toolkit_BRANCH}" "${AX25Toolkit_REPO}" "${INSTALL_DIR}"
     cd "${INSTALL_DIR}"
 fi
 
