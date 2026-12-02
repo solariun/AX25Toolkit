@@ -2569,6 +2569,22 @@ TEST(KissIo, PortSendsAndFilters) {
     ::close(sv[1]);
 }
 
+TEST(KissIo, OnTxSeesEveryFrame) {
+    VirtualNet net;
+    int seen = 0;
+    net.kiss_a.on_tx = [&](const std::vector<uint8_t>& f) {
+        Frame fr;
+        if (Frame::decode(f, fr)) ++seen;
+    };
+    Connection* accepted = nullptr;
+    net.router_b.listen([&](Connection* c) { accepted = c; });
+    auto* a = net.router_a.connect(Addr::make("N0CALL"));
+    EXPECT_EQ(seen, 1);                      // the SABM (the wire still delivers it)
+    ASSERT_NE(accepted, nullptr);
+    delete a;
+    delete accepted;
+}
+
 TEST(IniConfig, HashInValues) {
     const char* path = "/tmp/test_ax25tk_hash.ini";
     {

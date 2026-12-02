@@ -17,9 +17,10 @@ AX25ToolKit and feel free to change it").  All C++11, existing API unchanged.
 | L8 | `Kiss::set_port()` / `port()`: KISS port for sending and receiving | multi-port TNCs (Direwolf channels) |
 | L9 | `Connection::queued_bytes()` | back-pressure for programs feeding a session from a socket |
 | L10 | `ini.hpp`: an inline comment starts at `;` / `#` after whitespace following value text; a value may start with `#` | `channel = #ax25` read as empty |
+| L11 | `Kiss::on_tx`: an observer of every frame sent (alongside `on_send_hook` or the write) | monitors and counters without replacing the transport |
 
-Evidence: `test/test_ax25lib.cpp` 191 tests (11 new: RouterAliases ×4, RouterPath ×2,
-ConnectionQueue, KissIo ×3, IniConfig.HashInValues), all passing (run here with a minimal
+Evidence: `test/test_ax25lib.cpp` 192 tests (12 new: RouterAliases ×4, RouterPath ×2,
+ConnectionQueue, KissIo ×4, IniConfig.HashInValues), all passing (run here with a minimal
 GoogleTest stand-in, as GoogleTest is not installed on this machine); `bbs`, `ax25tnc`,
 `ax25sim`, `ax25send`, `ax25kiss` build without warnings.
 

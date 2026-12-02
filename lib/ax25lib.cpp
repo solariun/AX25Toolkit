@@ -353,6 +353,7 @@ bool Kiss::raw_write(const uint8_t* data, std::size_t len) {
 }
 
 bool Kiss::send_frame(const std::vector<uint8_t>& ax25) {
+    if (on_tx) on_tx(ax25);                         // monitor / counters
     if (on_send_hook) return on_send_hook(ax25);   // test / simulation path
     auto f = kiss::encode(ax25, kiss::Cmd::Data, port_);
     return raw_write(f.data(), f.size());

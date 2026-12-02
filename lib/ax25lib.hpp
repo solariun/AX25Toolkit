@@ -348,6 +348,10 @@ public:
     // If set, send_frame() calls this hook instead of the real I/O write.
     std::function<bool(const std::vector<uint8_t>&)> on_send_hook;
 
+    // Observer: called with every AX.25 payload send_frame() is given
+    // (before on_send_hook or the write), for monitors and counters.
+    std::function<void(const std::vector<uint8_t>&)> on_tx;
+
 private:
     // Write helper: writes to ext_fd_ if set, otherwise to serial_.
     bool raw_write(const uint8_t* data, std::size_t len);

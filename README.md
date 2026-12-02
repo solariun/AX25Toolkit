@@ -924,6 +924,9 @@ kiss.send_frame(ax25_bytes);
 // Drive the I/O loop from your event loop
 kiss.poll();   // non-blocking read; fires callback for each frame
 
+// Observe every frame sent (monitors, counters); the frame still goes out
+kiss.on_tx = [](const std::vector<uint8_t>& ax25) { /* log */ };
+
 // KISS port (multi-port TNCs such as Direwolf): frames go out on port 2,
 // received data frames on other ports are ignored
 kiss.set_port(2);
